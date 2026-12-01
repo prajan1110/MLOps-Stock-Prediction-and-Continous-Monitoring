@@ -23,6 +23,10 @@ python run.py
 
 Dashboard: `http://localhost:8501`. It collects intraday data and updates the existing Supabase-backed dashboard. The `dashboard/streamlit_app.py` wrapper also supports `streamlit run dashboard/streamlit_app.py`.
 
+The dashboard starts its data collector and model trainer once from the Streamlit app. `run.py` only launches Streamlit so the background workers are not started twice.
+
+If the dashboard reports `getaddrinfo failed`, DNS could not resolve the Supabase hostname. Set `SUPABASE_URL` to the project API URL (`https://<project-ref>.supabase.co`), not the Supabase dashboard URL, and verify that the project is active and the runtime has DNS/internet access. On Streamlit Community Cloud, set `SUPABASE_URL` and `SUPABASE_KEY` in **App settings -> Secrets**. After a network failure, database requests are paused for five minutes to prevent repeated errors, then retry automatically.
+
 ## 2. Dataset and DVC
 
 The new training dataset uses daily OHLCV rows, UTC timestamps, and a next-observation closing-price target. Validation checks required columns, types, positive prices, OHLC consistency, nonnegative volume, and duplicate ticker/timestamp pairs. Technical features use only the current and prior observations. Training partitions are chronological; validation MAE selects between Linear Regression and Random Forest, while the final test partition is held out from model selection.

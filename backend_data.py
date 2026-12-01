@@ -7,6 +7,7 @@ import logging
 import warnings
 warnings.filterwarnings('ignore')
 
+import socket
 import threading
 import time
 from datetime import datetime
@@ -14,6 +15,7 @@ import pandas as pd
 import yfinance as yf
 import pytz
 import os
+from urllib.parse import urlparse
 from dotenv import load_dotenv
 from supabase import create_client
 from src.config import ALL_STOCKS, INDIA_STOCKS, US_STOCKS
@@ -30,6 +32,11 @@ logger = logging.getLogger(__name__)
 # Timings
 DATA_REFRESH_SECONDS = 60  # Fetch data every 1 minute
 NUM_LAGS = 10  # Number of lag features for ML
+SUPABASE_RETRY_SECONDS = 300
+_database_state_lock = threading.Lock()
+_database_retry_after = 0.0
+_database_last_error = None
+_database_configuration_error = None
 
 # Connect to Supabase (supports both .env and Streamlit secrets)
 def get_supabase_credentials():
@@ -51,11 +58,91 @@ def get_supabase_credentials():
 supabase_url, supabase_key = get_supabase_credentials()
 
 if supabase_url and supabase_key:
-    supabase = create_client(supabase_url, supabase_key)
-    logger.info("✅ Connected to Supabase")
+    parsed_supabase_url = urlparse(supabase_url.strip())
+    if parsed_supabase_url.scheme not in {"http", "https"} or not parsed_supabase_url.hostname:
+        _database_configuration_error = (
+            "SUPABASE_URL must be a complete http(s) project URL. "
+            "Check the value in your local .env or Streamlit secrets."
+        )
+        supabase = None
+        logger.error(_database_configuration_error)
+    else:
+        try:
+            supabase = create_client(supabase_url.strip(), supabase_key.strip())
+            logger.info("Supabase client configured; connectivity will be checked on first request")
+        except (ValueError, TypeError) as error:
+            _database_configuration_error = (
+                "Could not configure the Supabase client. Check SUPABASE_URL and SUPABASE_KEY."
+            )
+            supabase = None
+            logger.error("%s (%s)", _database_configuration_error, type(error).__name__)
 else:
-    logger.error("❌ Missing Supabase credentials!")
+    _database_configuration_error = (
+        "Supabase credentials are missing. Add SUPABASE_URL and SUPABASE_KEY "
+        "to .env or Streamlit app secrets."
+    )
+    logger.warning(_database_configuration_error)
     supabase = None
+
+
+def is_database_request_allowed() -> bool:
+    """Return whether a configured Supabase client may be called now."""
+    if supabase is None:
+        return False
+    with _database_state_lock:
+        return time.monotonic() >= _database_retry_after
+
+
+def _record_database_success() -> None:
+    """Clear the connection backoff after a successful database request."""
+    global _database_retry_after, _database_last_error
+    with _database_state_lock:
+        _database_retry_after = 0.0
+        _database_last_error = None
+
+
+def _record_database_failure(operation: str, error: Exception) -> None:
+    """Open a cooldown after a failed request to avoid repeating network errors."""
+    global _database_retry_after, _database_last_error
+    if isinstance(error, socket.gaierror) or "getaddrinfo failed" in str(error).lower():
+        message = (
+            "Supabase hostname could not be resolved. Verify that SUPABASE_URL is your "
+            "project URL and that this machine has working DNS and internet access."
+        )
+    else:
+        message = (
+            f"Supabase {operation} failed ({type(error).__name__}). "
+            "Check project availability, URL, credentials, and network access."
+        )
+
+    with _database_state_lock:
+        should_log = time.monotonic() >= _database_retry_after
+        _database_last_error = message
+        _database_retry_after = time.monotonic() + SUPABASE_RETRY_SECONDS
+
+    if should_log:
+        logger.warning(
+            "%s Database requests paused for %d seconds before retrying. Details: %s",
+            message,
+            SUPABASE_RETRY_SECONDS,
+            error,
+        )
+
+
+def get_database_status() -> str | None:
+    """Return an actionable database status message when Supabase is unavailable."""
+    if supabase is None:
+        return _database_configuration_error or "Supabase client is not configured."
+    with _database_state_lock:
+        if _database_last_error is None:
+            return None
+        if time.monotonic() < _database_retry_after:
+            return (
+                f"{_database_last_error} Retrying database requests after the "
+                f"{SUPABASE_RETRY_SECONDS}-second cooldown."
+            )
+        return "Retrying Supabase connectivity on the next database operation."
+
 
 # Background thread variables
 collector_thread = None
@@ -232,17 +319,20 @@ def fetch_stock_data(ticker: str) -> pd.DataFrame:
         return pd.DataFrame()
 
 
-def save_to_database(df: pd.DataFrame):
-    """Save stock data to Supabase database"""
-    if df.empty or not supabase:
-        return
-    
+def save_to_database(df: pd.DataFrame) -> bool:
+    """Save stock data to Supabase database when connectivity is available."""
+    if df.empty or not is_database_request_allowed():
+        return False
+
     try:
         records = df.to_dict('records')
         supabase.table('ohlcv').upsert(records, on_conflict='date,symbol').execute()
+        _record_database_success()
         logger.info(f"✅ Saved {len(records)} records to database")
+        return True
     except Exception as e:
-        logger.error(f"❌ Error saving to database: {e}")
+        _record_database_failure("write", e)
+        return False
 
 
 # ============================================================================
@@ -251,11 +341,12 @@ def save_to_database(df: pd.DataFrame):
 
 def get_stock_data(symbol: str, limit: int = 1000) -> pd.DataFrame:
     """Get stock data from database"""
-    if not supabase:
+    if not is_database_request_allowed():
         return pd.DataFrame()
-    
+
     try:
         response = supabase.table('ohlcv').select('*').eq('symbol', symbol).order('date', desc=True).limit(limit).execute()
+        _record_database_success()
         
         if response.data:
             df = pd.DataFrame(response.data)
@@ -263,13 +354,13 @@ def get_stock_data(symbol: str, limit: int = 1000) -> pd.DataFrame:
             return df.sort_values('date')
         return pd.DataFrame()
     except Exception as e:
-        logger.error(f"Error getting data for {symbol}: {e}")
+        _record_database_failure("read", e)
         return pd.DataFrame()
 
 
 def get_predictions(symbol: str = None, limit: int = 10) -> pd.DataFrame:
     """Get latest predictions from database"""
-    if not supabase:
+    if not is_database_request_allowed():
         return pd.DataFrame()
     
     try:
@@ -278,6 +369,7 @@ def get_predictions(symbol: str = None, limit: int = 10) -> pd.DataFrame:
             query = query.eq('symbol', symbol)
         query = query.order('date', desc=True).limit(limit)
         response = query.execute()
+        _record_database_success()
         
         if response.data:
             df = pd.DataFrame(response.data)
@@ -285,14 +377,14 @@ def get_predictions(symbol: str = None, limit: int = 10) -> pd.DataFrame:
             return df
         return pd.DataFrame()
     except Exception as e:
-        logger.error(f"Error getting predictions: {e}")
+        _record_database_failure("read", e)
         return pd.DataFrame()
 
 
-def save_prediction(symbol: str, predicted_price: float, confidence: float):
-    """Save prediction to database"""
-    if not supabase:
-        return
+def save_prediction(symbol: str, predicted_price: float, confidence: float) -> bool:
+    """Save prediction to database when connectivity is available."""
+    if not is_database_request_allowed():
+        return False
     
     try:
         data = {
@@ -302,15 +394,20 @@ def save_prediction(symbol: str, predicted_price: float, confidence: float):
             'date': datetime.utcnow().isoformat()
         }
         supabase.table('model_predictions').insert(data).execute()
+        _record_database_success()
         logger.info(f"✅ Saved prediction: {symbol} ${predicted_price:.2f}")
+        return True
     except Exception as e:
-        logger.error(f"Error saving prediction: {e}")
+        _record_database_failure("write", e)
+        return False
 
 
-def save_model_performance(symbol: str, model_type: str, mae: float, mse: float, r2: float):
-    """Save model performance metrics to database"""
-    if not supabase:
-        return
+def save_model_performance(
+    symbol: str, model_type: str, mae: float, mse: float, r2: float
+) -> bool:
+    """Save model performance metrics when connectivity is available."""
+    if not is_database_request_allowed():
+        return False
     
     try:
         data = {
@@ -322,13 +419,16 @@ def save_model_performance(symbol: str, model_type: str, mae: float, mse: float,
             'trained_at': datetime.utcnow().isoformat()
         }
         supabase.table('model_performance').insert(data).execute()
+        _record_database_success()
+        return True
     except Exception as e:
-        logger.error(f"Error saving performance: {e}")
+        _record_database_failure("write", e)
+        return False
 
 
 def get_model_performance(symbol: str = None, limit: int = 1) -> pd.DataFrame:
     """Get latest model performance metrics from database"""
-    if not supabase:
+    if not is_database_request_allowed():
         return pd.DataFrame()
     
     try:
@@ -337,6 +437,7 @@ def get_model_performance(symbol: str = None, limit: int = 1) -> pd.DataFrame:
             query = query.eq('symbol', symbol)
         query = query.order('trained_at', desc=True).limit(limit)
         response = query.execute()
+        _record_database_success()
         
         if response.data:
             df = pd.DataFrame(response.data)
@@ -344,7 +445,7 @@ def get_model_performance(symbol: str = None, limit: int = 1) -> pd.DataFrame:
             return df
         return pd.DataFrame()
     except Exception as e:
-        logger.error(f"Error getting model performance: {e}")
+        _record_database_failure("read", e)
         return pd.DataFrame()
 
 
@@ -400,13 +501,30 @@ def _collect_data_continuously():
     
     while data_collection_active:
         try:
-            # Fetch data for all stocks
+            fetched_count = 0
+            saved_count = 0
             for ticker in ALL_STOCKS:
                 df = fetch_stock_data(ticker)
                 if not df.empty:
-                    save_to_database(df)
+                    fetched_count += 1
+                    if save_to_database(df):
+                        saved_count += 1
             
-            logger.info(f"✅ Collected data for {len(ALL_STOCKS)} stocks")
+            status = get_database_status()
+            if status:
+                logger.warning(
+                    "Fetched market data for %d/%d stocks, but could not save it to Supabase. %s",
+                    fetched_count,
+                    len(ALL_STOCKS),
+                    status,
+                )
+            else:
+                logger.info(
+                    "Fetched market data for %d/%d stocks and saved %d ticker batches to Supabase",
+                    fetched_count,
+                    len(ALL_STOCKS),
+                    saved_count,
+                )
             time.sleep(DATA_REFRESH_SECONDS)
             
         except Exception as e:
@@ -457,5 +575,7 @@ __all__ = [
     'start_data_collection',
     'stop_data_collection',
     'is_market_open',
-    'get_market_status'
+    'get_market_status',
+    'is_database_request_allowed',
+    'get_database_status',
 ]

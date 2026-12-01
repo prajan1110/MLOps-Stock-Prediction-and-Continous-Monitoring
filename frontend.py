@@ -26,7 +26,15 @@ from pathlib import Path
 from streamlit_autorefresh import st_autorefresh
 
 # Import from backend
-from backend_data import get_stock_data, get_predictions, is_market_open, get_market_status, start_data_collection, get_model_performance
+from backend_data import (
+    get_database_status,
+    get_model_performance,
+    get_predictions,
+    get_stock_data,
+    get_market_status,
+    is_market_open,
+    start_data_collection,
+)
 from backend_main import start_model_training
 
 import logging
@@ -67,6 +75,12 @@ def initialize_backend():
 
 # Auto-start backend when app loads
 initialize_backend()
+database_status = get_database_status()
+if database_status:
+    st.warning(
+        "Supabase is unavailable. The dashboard cannot load or save database-backed data yet. "
+        f"{database_status} Check the project URL in Streamlit secrets and verify internet/DNS access."
+    )
 
 # ============================================================================
 # HELPERS: TIME ALIGNMENT FOR PREDICTIONS

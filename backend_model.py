@@ -16,6 +16,8 @@ from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 
 from backend_data import (
     ALL_STOCKS,
+    get_database_status,
+    is_database_request_allowed,
     get_stock_data,
     create_ml_features,
     save_prediction,
@@ -197,7 +199,11 @@ def train_and_predict_one_stock(ticker: str):
         best_model, model_name, metrics = select_best_model(linear_model, forest_model, X_val, y_val)
         
         # Step 6: Save model performance to database
-        save_model_performance(ticker, model_name, metrics['mae'], metrics['mse'], metrics['r2'])
+        if not save_model_performance(
+            ticker, model_name, metrics['mae'], metrics['mse'], metrics['r2']
+        ):
+            logger.warning("   Skipping prediction for %s because its metrics were not saved", ticker)
+            return None
         
         # Step 7: Make prediction for next period
         latest_features = df_features[feature_cols].iloc[-1:].values
@@ -209,7 +215,9 @@ def train_and_predict_one_stock(ticker: str):
         confidence = calculate_confidence_score(metrics, price_volatility)
         
         # Step 9: Save prediction to database
-        save_prediction(ticker, float(predicted_price), float(confidence))
+        if not save_prediction(ticker, float(predicted_price), float(confidence)):
+            logger.warning("   Prediction for %s was not saved to Supabase", ticker)
+            return None
         
         logger.info(f"   💰 Predicted Price: ${predicted_price:.2f} (Confidence: {confidence:.0f}%)")
         
@@ -228,17 +236,42 @@ def train_and_predict_one_stock(ticker: str):
 
 def train_and_predict_all_stocks():
     """Train models and make predictions for all stocks"""
+    if not is_database_request_allowed():
+        logger.warning(
+            "Skipping model training because Supabase is unavailable. %s",
+            get_database_status(),
+        )
+        return []
+
     logger.info("=" * 80)
     logger.info("🚀 TRAINING MODELS FOR ALL STOCKS")
     logger.info("=" * 80)
     
     results = []
     for ticker in ALL_STOCKS:
+        if not is_database_request_allowed():
+            logger.warning(
+                "Stopping this training cycle after Supabase became unavailable. "
+                "Completed %d/%d tickers. %s",
+                len(results),
+                len(ALL_STOCKS),
+                get_database_status(),
+            )
+            break
         result = train_and_predict_one_stock(ticker)
         if result:
             results.append(result)
     
-    logger.info(f"\n✅ Successfully trained {len(results)}/{len(ALL_STOCKS)} stocks")
+    if results:
+        logger.info(
+            "Completed training and saved predictions for %d/%d stocks",
+            len(results),
+            len(ALL_STOCKS),
+        )
+    elif is_database_request_allowed():
+        logger.warning(
+            "No stocks were trained. Supabase has no ticker histories with enough usable data yet."
+        )
     return results
 
 

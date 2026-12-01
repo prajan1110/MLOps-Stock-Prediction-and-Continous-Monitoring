@@ -56,10 +56,17 @@ def _train_models_continuously():
                 logger.info(f"   India Time: {market_status['indian_time']}")
                 logger.info("=" * 80)
                 
-                # Train all models
-                train_and_predict_all_stocks()
-                
-                logger.info("\n✅ Training complete. Next training in 5 minutes...")
+                # Train all models from the backend worker.
+                results = train_and_predict_all_stocks()
+                if results:
+                    logger.info(
+                        "Training cycle saved predictions for %d stocks; next check in 5 minutes",
+                        len(results),
+                    )
+                else:
+                    logger.warning(
+                        "No predictions were saved this cycle; next training check in 5 minutes"
+                    )
                 time.sleep(300)  # Wait 5 minutes
                 
             else:

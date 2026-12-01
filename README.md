@@ -366,6 +366,9 @@ The Streamlit refresh component is included in the root requirements and `requir
 - Confirm `.env` exists at the repository root and contains the correct URL and publishable/anon key.
 - Verify the Supabase project is active and that `supabase_tables.sql` has been run.
 - Restart Streamlit after changing environment variables.
+- `getaddrinfo failed` means the configured hostname could not be resolved; it is a DNS/network or hostname problem, not an invalid database table. For a project reference such as `your-project-ref`, the URL must be `https://your-project-ref.supabase.co` (not the Supabase dashboard URL). In Streamlit Community Cloud, add `SUPABASE_URL` and `SUPABASE_KEY` under **App settings → Secrets** in TOML format. Check that the project is not paused and that the deployment environment has outbound DNS/internet access.
+- The dashboard now reports Supabase outages and pauses repeat database requests for five minutes after a connection failure. Once DNS/network access is restored, the next request retries automatically; refresh the app if its warning is still visible.
+- The collector and trainer are started by the Streamlit app. `run.py` launches Streamlit only, avoiding duplicate background workers.
 
 ### No prediction models or API returns 404
 
